@@ -12,8 +12,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="h-full antialiased dark font-sans">
-      <body className="min-h-full flex flex-col bg-zinc-950 text-zinc-100">{children}</body>
+    <html lang="en" className="h-full antialiased font-sans">
+      <body className="min-h-full flex flex-col bg-[#EAF8FA] text-slate-800 antialiased selection:bg-brand-500 selection:text-white">
+        {children}
+      </body>
     </html>
   );
 }

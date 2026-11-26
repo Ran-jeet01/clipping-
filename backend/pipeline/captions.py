@@ -260,6 +260,7 @@ def render_captions_pillow_fallback(
         "-map", "0:v", "-map", "1:a?",
         *encoder_args,
         "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
         str(out_path)
     ]
 
@@ -371,6 +372,8 @@ def burn_captions(
         "aac",
         "-b:a",
         "192k",
+        "-movflags",
+        "+faststart",
         str(out_path),
     ]
 

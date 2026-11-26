@@ -7,14 +7,30 @@ Provides RESTful endpoints for:
 - SQLite database initialization & Phase 3 data seeding
 """
 
+import json
 import logging
 import os
 import shutil
+import sys
+import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+# Ensure project root is in sys.path when running uvicorn directly from inside backend/
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# Force IPv4 socket resolution globally to prevent Linux IPv6 black-hole hanging
+import socket
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+socket.getaddrinfo = _ipv4_getaddrinfo
 
 # Ensure Google OAuth allows http://localhost in local development
 os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
@@ -27,6 +43,9 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from backend.database import (
     DEFAULT_DB_PATH,
+    cancel_job,
+    clean_orphaned_jobs,
+    clean_orphaned_posts,
     create_job,
     create_scheduled_post,
     delete_job,
@@ -35,6 +54,7 @@ from backend.database import (
     get_all_jobs,
     get_clip,
     get_db_connection,
+    get_existing_active_or_published_post,
     get_job,
     get_scheduled_post,
     get_scheduled_posts,
@@ -42,18 +62,23 @@ from backend.database import (
     get_social_accounts,
     init_db,
     seed_from_phase3_if_empty,
+    update_clip,
     update_clip_metadata,
     upsert_social_account,
 )
 from backend.pipeline.llm_hooks import generate_social_metadata_for_clip
 from backend.pipeline.publisher import (
+    exchange_meta_oauth_code,
+    exchange_tiktok_oauth_code,
     exchange_youtube_oauth_code,
+    get_meta_oauth_url,
+    get_tiktok_oauth_url,
     get_youtube_oauth_url,
     publish_post,
     start_scheduler_loop,
     stop_scheduler_loop,
 )
-from backend.pipeline.transcript import extract_video_id
+from backend.pipeline.transcript import extract_video_id, parse_timestamp_to_seconds
 
 # Configure logging
 logging.basicConfig(
@@ -73,6 +98,12 @@ async def lifespan(app: FastAPI):
     """Initialize SQLite database, seed initial verified clips, and start scheduler."""
     logger.info("Initializing database...")
     init_db(DEFAULT_DB_PATH)
+    orphaned_recovered = clean_orphaned_jobs(DEFAULT_DB_PATH)
+    if orphaned_recovered:
+        logger.info(f"Cleaned {len(orphaned_recovered)} orphaned jobs from previous session: {orphaned_recovered}")
+    orphaned_posts = clean_orphaned_posts(DEFAULT_DB_PATH)
+    if orphaned_posts:
+        logger.info(f"Cleaned {len(orphaned_posts)} orphaned upload posts from previous session: {orphaned_posts}")
     seeded = seed_from_phase3_if_empty(DEFAULT_DB_PATH)
     if seeded:
         logger.info("Database successfully seeded with Phase 3 verified clips.")
@@ -121,8 +152,36 @@ class CreateJobRequest(BaseModel):
     num_clips: int = Field(
         default=3,
         ge=1,
-        le=10,
-        description="Number of viral clips to identify and process (1-10)",
+        le=20,
+        description="Number of viral clips to identify and process (1-20)",
+    )
+    add_subtitles: bool = Field(
+        default=True,
+        description="Whether to generate and burn dynamic karaoke subtitles onto clips",
+    )
+    remove_silence: bool = Field(
+        default=True,
+        description="Whether to remove dead-air pauses and awkward silences with jump cuts",
+    )
+    reframe_mode: str = Field(
+        default="blur_fill",
+        description="Vertical reframing layout mode: 'blur_fill', 'full_crop', 'podcast_headline' (Diary of a CEO cinematic frame with headline card for camera-switching & single speakers), or 'podcast_split' (stacked 2-speaker host/guest for wide desk shots)",
+    )
+    custom_prompt: str | None = Field(
+        default=None,
+        description="Optional clipping bounty requirements, required creator tags (@username), hashtags, or specific scene instructions.",
+    )
+    time_range_enabled: bool = Field(
+        default=False,
+        description="Whether custom time range clipping is enabled",
+    )
+    time_range_start: str | float | None = Field(
+        default=None,
+        description="Custom clipping window start timestamp (e.g., '02:30', '150s', '01:15:30')",
+    )
+    time_range_end: str | float | None = Field(
+        default=None,
+        description="Custom clipping window end timestamp (e.g., '03:45', '225s', '01:17:15')",
     )
 
 
@@ -181,11 +240,40 @@ def create_clipping_job(
             detail=f"Invalid YouTube URL: {e}",
         )
 
+    # Validate and parse custom time range if enabled or supplied
+    parsed_start = None
+    parsed_end = None
+    if request.time_range_enabled or (request.time_range_start is not None and request.time_range_end is not None):
+        parsed_start = parse_timestamp_to_seconds(request.time_range_start)
+        parsed_end = parse_timestamp_to_seconds(request.time_range_end)
+
+        if parsed_start is None or parsed_end is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid timestamp format. Please provide valid timestamps like '02:30', '150s', or '01:15:00'.",
+            )
+        if parsed_end <= parsed_start:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"End timestamp ({parsed_end:.1f}s) must be greater than start timestamp ({parsed_start:.1f}s).",
+            )
+        if (parsed_end - parsed_start) < 5.0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Selected time range window must be at least 5 seconds long.",
+            )
+
     # Insert job into SQLite
     job = create_job(
         source_url=request.source_url,
         video_id=video_id,
         num_clips=request.num_clips,
+        add_subtitles=request.add_subtitles,
+        remove_silence=request.remove_silence,
+        reframe_mode=request.reframe_mode,
+        custom_prompt=request.custom_prompt,
+        time_range_start=parsed_start,
+        time_range_end=parsed_end,
         db_path=DEFAULT_DB_PATH,
     )
 
@@ -197,10 +285,17 @@ def create_clipping_job(
         job_id=job["id"],
         source_url=request.source_url,
         num_clips=request.num_clips,
+        add_subtitles=request.add_subtitles,
+        remove_silence=request.remove_silence,
+        reframe_mode=request.reframe_mode,
+        custom_prompt=request.custom_prompt,
+        time_range_start=parsed_start,
+        time_range_end=parsed_end,
         db_path=DEFAULT_DB_PATH,
     )
 
-    logger.info(f"Dispatched background clipping job {job['id']} for {request.source_url}")
+    range_log = f" [Time Range: {parsed_start}s - {parsed_end}s]" if parsed_start is not None else ""
+    logger.info(f"Dispatched background clipping job {job['id']} for {request.source_url}{range_log}")
     return job
 
 
@@ -220,6 +315,37 @@ def get_job_by_id(job_id: str) -> dict[str, Any]:
             detail=f"Job with id '{job_id}' not found.",
         )
     return job
+
+
+@app.post("/api/jobs/{job_id}/stop", tags=["Jobs"])
+@app.post("/api/jobs/{job_id}/cancel", tags=["Jobs"])
+def stop_clipping_job(job_id: str) -> dict[str, Any]:
+    """Stop/cancel an in-progress video clipping job, preserving already-generated clips."""
+    job = get_job(job_id, db_path=DEFAULT_DB_PATH)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job with id '{job_id}' not found.",
+        )
+
+    if job["status"] in ("completed", "failed", "cancelled"):
+        return {
+            "status": job["status"],
+            "job_id": job_id,
+            "message": f"Job is already {job['status']}.",
+            "job": job,
+        }
+
+    from backend.orchestrator import cancel_job_orchestrator
+
+    cancel_job_orchestrator(job_id, db_path=DEFAULT_DB_PATH)
+    updated_job = get_job(job_id, db_path=DEFAULT_DB_PATH)
+    return {
+        "status": "cancelled",
+        "job_id": job_id,
+        "message": "Clipping job was stopped successfully.",
+        "job": updated_job,
+    }
 
 
 @app.delete("/api/jobs/{job_id}", tags=["Jobs"])
@@ -259,7 +385,7 @@ def delete_job_by_id(job_id: str) -> dict[str, Any]:
 # Phase 7 Social Publishing Schemas & Endpoints
 # -----------------------------------------------------------------------------
 class ConnectAccountRequest(BaseModel):
-    platform: str = Field(..., description="Platform identifier: 'youtube', 'instagram', or 'tiktok'")
+    platform: str = Field(..., description="Platform identifier: 'youtube', 'instagram', 'facebook', or 'tiktok'")
     account_name: str = Field(..., description="Display name / handle of the creator account")
     channel_id: str | None = Field(default=None, description="External platform channel or user ID")
     mode: str = Field(default="sandbox", description="'live_oauth' or 'sandbox'")
@@ -268,12 +394,37 @@ class ConnectAccountRequest(BaseModel):
 
 class PublishClipRequest(BaseModel):
     clip_id: str = Field(..., description="ID of clip to publish")
-    platform: str = Field(default="youtube_shorts", description="'youtube_shorts', 'instagram_reels', or 'tiktok'")
+    platform: str = Field(
+        default="youtube_shorts",
+        description="'youtube_shorts', 'instagram_reels', 'facebook_reels', or 'tiktok'",
+    )
+    platforms: list[str] | None = Field(
+        default=None,
+        description="Optional list of multiple platforms to publish to",
+    )
     title: str = Field(..., description="Video title or primary hook header")
     caption: str | None = Field(default="", description="Description or caption with hashtags")
     tags: list[str] = Field(default_factory=list, description="Array of SEO tags")
     privacy_status: str = Field(default="public", description="'public', 'unlisted', or 'private'")
     scheduled_for: str | None = Field(default=None, description="Optional ISO-8601 target upload timestamp")
+    force_republish: bool = Field(default=False, description="If True, re-publishes even if already published")
+
+
+class BatchPublishRequest(BaseModel):
+    clip_ids: list[str] = Field(..., min_length=1, description="List of clip IDs to publish")
+    platforms: list[str] = Field(
+        ...,
+        min_length=1,
+        description="List of target platforms, e.g. ['youtube_shorts', 'tiktok', 'instagram_reels', 'facebook_reels']",
+    )
+    title: str | None = Field(default=None, description="Optional custom title override for all clips")
+    caption: str | None = Field(default=None, description="Optional custom caption override for all clips")
+    tags: list[str] = Field(default_factory=list, description="Array of SEO tags")
+    privacy_status: str = Field(default="public", description="'public', 'unlisted', or 'private'")
+    scheduled_for: str | None = Field(default=None, description="Optional ISO timestamp; if empty or now, queued for immediate sequential publishing")
+    stagger_seconds: int = Field(default=0, description="Optional spacing in seconds between scheduled posts")
+    skip_already_published: bool = Field(default=True, description="If True, skips platforms where clip is already published")
+    force_republish: bool = Field(default=False, description="If True, forces publishing even if already live")
 
 
 class GenerateMetadataRequest(BaseModel):
@@ -314,9 +465,10 @@ def connect_social_account(request: ConnectAccountRequest) -> dict[str, Any]:
 def get_oauth_url(redirect_uri: str = "http://localhost:8000/api/social/oauth/youtube/callback") -> dict[str, Any]:
     """Get YouTube OAuth 2.0 authorization URL or sandbox fallback."""
     res = get_youtube_oauth_url(redirect_uri=redirect_uri)
-    # Ensure both url and auth_url keys are present for frontend flexibility
-    if "auth_url" not in res and "url" in res:
-        res["auth_url"] = res["url"]
+    target = res.get("auth_url") or res.get("url")
+    res["auth_url"] = target
+    res["oauth_url"] = target
+    res["url"] = target
     return res
 
 
@@ -372,6 +524,134 @@ def handle_youtube_oauth_redirect(
         return RedirectResponse(url=f"http://localhost:3000/?oauth=error&msg={type(exc).__name__}")
 
 
+@app.get("/api/social/accounts/meta-oauth-url", tags=["Social Media"])
+def get_meta_oauth_url_endpoint(
+    redirect_uri: str = "http://localhost:8000/api/social/oauth/meta/callback",
+) -> dict[str, Any]:
+    """Get Meta (Facebook Login for Instagram & Facebook Pages) OAuth 2.0 authorization URL."""
+    res = get_meta_oauth_url(redirect_uri=redirect_uri)
+    target = res.get("auth_url") or res.get("url")
+    res["auth_url"] = target
+    res["oauth_url"] = target
+    res["url"] = target
+    return res
+
+
+@app.get("/api/social/oauth/meta/callback", tags=["Social Media"])
+def handle_meta_oauth_redirect(
+    code: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+    state: str | None = None,
+):
+    """Handle Meta OAuth 2.0 browser redirect callback on FastAPI.
+
+    Exchanges authorization code for a long-lived user/page token, discovers linked
+    Facebook Pages and Instagram Professional accounts, saves them in SQLite with
+    mode='live_oauth', and redirects back to http://localhost:3000/social.
+    """
+    if error or error_description:
+        err_text = error_description or error or "Meta authorization denied"
+        logger.error(f"Meta OAuth authorization error: {err_text}")
+        return RedirectResponse(
+            url=f"http://localhost:3000/social?oauth=meta_error&msg={urllib.parse.quote(err_text[:220])}"
+        )
+
+    if not code:
+        logger.error("Meta OAuth callback received without authorization code.")
+        return RedirectResponse(url="http://localhost:3000/social?oauth=meta_error&msg=missing_code")
+
+    try:
+        redirect_uri = "http://localhost:8000/api/social/oauth/meta/callback"
+        discovered_accounts = exchange_meta_oauth_code(
+            code=code,
+            redirect_uri=redirect_uri,
+            state=state,
+            db_path=DEFAULT_DB_PATH,
+        )
+
+        platforms_connected = {acct["platform"] for acct in discovered_accounts}
+        with get_db_connection(DEFAULT_DB_PATH) as conn:
+            for plat in platforms_connected:
+                conn.execute("DELETE FROM social_accounts WHERE platform = ? AND mode = 'sandbox'", (plat,))
+
+        saved_names: list[str] = []
+        for acct_data in discovered_accounts:
+            saved = upsert_social_account(acct_data, db_path=DEFAULT_DB_PATH)
+            if saved:
+                saved_names.append(f"{saved.get('platform')}: {saved.get('account_name')}")
+
+        summary = ", ".join(saved_names)
+        logger.info(f"Connected live Meta account(s): {summary}")
+        return RedirectResponse(
+            url=f"http://localhost:3000/social?oauth=meta_connected&connected={urllib.parse.quote(summary[:200])}"
+        )
+    except Exception as exc:
+        logger.error(f"Failed to complete Meta OAuth callback: {exc}")
+        return RedirectResponse(
+            url=f"http://localhost:3000/social?oauth=meta_error&msg={urllib.parse.quote(str(exc)[:420])}"
+        )
+
+
+@app.get("/api/social/accounts/tiktok-oauth-url", tags=["Social Media"])
+def get_tiktok_oauth_url_endpoint(
+    redirect_uri: str | None = None,
+) -> dict[str, Any]:
+    """Get TikTok Login Kit v2 OAuth 2.0 authorization URL."""
+    res = get_tiktok_oauth_url(redirect_uri=redirect_uri)
+    target = res.get("auth_url") or res.get("url")
+    res["auth_url"] = target
+    res["oauth_url"] = target
+    res["url"] = target
+    return res
+
+
+@app.get("/api/social/oauth/tiktok/callback", tags=["Social Media"])
+def handle_tiktok_oauth_redirect(
+    code: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+    state: str | None = None,
+):
+    """Handle TikTok Login Kit v2 browser redirect callback on FastAPI.
+
+    Exchanges authorization code for user access/refresh tokens, saves creator profile
+    in SQLite with mode='live_oauth', and redirects back to the frontend Social Queue.
+    """
+    frontend_base = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    if error or error_description:
+        err_text = error_description or error or "TikTok authorization denied"
+        logger.error(f"TikTok OAuth authorization error: {err_text}")
+        return RedirectResponse(
+            url=f"{frontend_base}/social?oauth=tiktok_error&msg={urllib.parse.quote(err_text[:220])}"
+        )
+
+    if not code:
+        logger.error("TikTok OAuth callback received without authorization code.")
+        return RedirectResponse(url=f"{frontend_base}/social?oauth=tiktok_error&msg=missing_code")
+
+    try:
+        account_data = exchange_tiktok_oauth_code(
+            code=code,
+            state=state,
+            db_path=DEFAULT_DB_PATH,
+        )
+        with get_db_connection(DEFAULT_DB_PATH) as conn:
+            conn.execute("DELETE FROM social_accounts WHERE platform = 'tiktok' AND mode = 'sandbox'")
+
+        saved = upsert_social_account(account_data, db_path=DEFAULT_DB_PATH)
+        acct_name = (saved or account_data).get("account_name", "TikTok Creator")
+        logger.info(f"Connected live TikTok creator: {acct_name}")
+        return RedirectResponse(
+            url=f"{frontend_base}/social?oauth=tiktok_connected&connected={urllib.parse.quote(acct_name[:180])}"
+        )
+    except Exception as exc:
+        logger.error(f"Failed to complete TikTok OAuth callback: {exc}")
+        return RedirectResponse(
+            url=f"{frontend_base}/social?oauth=tiktok_error&msg={urllib.parse.quote(str(exc)[:420])}"
+        )
+
+
 @app.post("/api/social/accounts/oauth-callback", tags=["Social Media"])
 def handle_oauth_callback(request: OAuthCallbackRequest) -> dict[str, Any]:
     """Exchange authorization code and link YouTube account programmatically."""
@@ -417,7 +697,23 @@ def generate_metadata_endpoint(clip_id: str, request: GenerateMetadataRequest) -
     if not clip:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Clip '{clip_id}' not found.")
 
-    new_meta = generate_social_metadata_for_clip(clip, custom_prompt=request.custom_prompt)
+    # Check for cached video_details.json from the job to preserve channel/owner & tags
+    video_metadata = None
+    job_id = clip.get("job_id")
+    if job_id:
+        v_details_path = OUTPUT_DIR / "jobs" / job_id / "video_details.json"
+        if v_details_path.exists():
+            try:
+                with open(v_details_path, "r", encoding="utf-8") as f:
+                    video_metadata = json.load(f)
+            except Exception:
+                video_metadata = None
+
+    new_meta = generate_social_metadata_for_clip(
+        clip,
+        custom_prompt=request.custom_prompt,
+        video_metadata=video_metadata,
+    )
     updated_clip = update_clip_metadata(clip_id, new_meta, db_path=DEFAULT_DB_PATH)
     return {
         "status": "success",
@@ -427,14 +723,235 @@ def generate_metadata_endpoint(clip_id: str, request: GenerateMetadataRequest) -
     }
 
 
+class UpdateClipRequest(BaseModel):
+    """Payload to update an existing clip's title, hook, captions, and hashtags."""
+
+    title: str | None = Field(default=None, description="Updated clip title")
+    hook_text: str | None = Field(default=None, description="Updated opening hook text")
+    social_metadata: dict[str, Any] | None = Field(
+        default=None,
+        description="Updated social metadata including platform captions and hashtags",
+    )
+
+
+@app.patch("/api/clips/{clip_id}", tags=["Clips"])
+@app.put("/api/clips/{clip_id}", tags=["Clips"])
+def update_clip_endpoint(clip_id: str, request: UpdateClipRequest) -> dict[str, Any]:
+    """Directly update an existing clip's title, hook, captions, and hashtags."""
+    clip = get_clip(clip_id, db_path=DEFAULT_DB_PATH)
+    if not clip:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Clip '{clip_id}' not found.",
+        )
+
+    updated_clip = update_clip(
+        clip_id=clip_id,
+        title=request.title,
+        hook_text=request.hook_text,
+        social_metadata=request.social_metadata,
+        db_path=DEFAULT_DB_PATH,
+    )
+    return {
+        "status": "success",
+        "clip_id": clip_id,
+        "clip": updated_clip,
+    }
+
+
+def _sequential_low_cpu_publisher(
+    post_ids: list[str],
+    db_path: Path | str = DEFAULT_DB_PATH,
+    cooldown_seconds: float = 1.5,
+) -> None:
+    """Execute queued posts sequentially with controlled pacing to maintain low CPU and memory usage."""
+    # Deduplicate post IDs preserving order
+    deduped_ids = list(dict.fromkeys(post_ids))
+    logger.info(f"[Low-CPU Worker] Starting sequential batch publish of {len(deduped_ids)} post(s)...")
+    success_count = 0
+    fail_count = 0
+    for idx, post_id in enumerate(deduped_ids, start=1):
+        try:
+            logger.info(f"[Low-CPU Worker] Processing post {idx}/{len(deduped_ids)} (ID: {post_id})...")
+            res = publish_post(post_id, db_path=db_path)
+            if res.get("status") == "published":
+                success_count += 1
+                logger.info(f"[Low-CPU Worker] Successfully published post {idx}/{len(deduped_ids)} ({res.get('platform_url')}).")
+            else:
+                logger.info(f"[Low-CPU Worker] Post {idx}/{len(deduped_ids)} finished with status '{res.get('status')}'.")
+        except Exception as exc:
+            fail_count += 1
+            logger.error(f"[Low-CPU Worker] Failed to publish post {post_id}: {exc}")
+
+        # Gentle cool-down between posts so CPU/FFmpeg threads and network buffers reset
+        if idx < len(deduped_ids):
+            time.sleep(cooldown_seconds)
+
+    logger.info(f"[Low-CPU Worker] Completed batch: {success_count} succeeded, {fail_count} failed.")
+
+
+@app.post("/api/social/publish-batch", status_code=status.HTTP_201_CREATED, tags=["Social Media"])
+def publish_batch_clips_endpoint(
+    request: BatchPublishRequest,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    """Publish multiple clips to multiple platforms with low-CPU sequential queue processing."""
+    if not request.clip_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No clip_ids provided.")
+    if not request.platforms:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No platforms selected.")
+
+    # Determine if scheduled or immediate
+    is_immediate = True
+    target_dt = None
+    if request.scheduled_for:
+        try:
+            target_dt = datetime.fromisoformat(request.scheduled_for.replace("Z", "+00:00"))
+            if target_dt > datetime.now(timezone.utc):
+                is_immediate = False
+        except Exception:
+            is_immediate = True
+
+    created_posts: list[dict[str, Any]] = []
+    post_ids_to_publish_immediately: list[str] = []
+
+    from datetime import timedelta
+
+    for c_idx, clip_id in enumerate(request.clip_ids):
+        clip = get_clip(clip_id, db_path=DEFAULT_DB_PATH)
+        if not clip:
+            logger.warning(f"Batch publish skipped nonexistent clip '{clip_id}'")
+            continue
+
+        raw_meta = clip.get("social_metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                meta = json.loads(raw_meta)
+            except Exception:
+                meta = {}
+
+        for p_idx, platform in enumerate(request.platforms):
+            clean_plat = platform.lower().strip()
+
+            # Prevent duplicate postings if already published or actively uploading
+            existing = get_existing_active_or_published_post(clip_id, clean_plat, db_path=DEFAULT_DB_PATH)
+            if existing and not request.force_republish:
+                if existing.get("status") == "published" and request.skip_already_published:
+                    logger.info(
+                        f"Skipping batch publish for clip '{clip_id}' on {clean_plat}: "
+                        f"already published at {existing.get('platform_url')}."
+                    )
+                    created_posts.append(existing)
+                    continue
+                elif existing.get("status") in ("uploading", "queued"):
+                    logger.info(
+                        f"Skipping duplicate queue for clip '{clip_id}' on {clean_plat}: "
+                        f"currently {existing.get('status')} (post ID {existing['id']})."
+                    )
+                    created_posts.append(existing)
+                    continue
+
+            # Resolve platform-appropriate title, caption, tags
+            effective_title = request.title.strip() if request.title else None
+            effective_caption = request.caption.strip() if request.caption else None
+            effective_tags = list(request.tags) if request.tags else []
+
+            # Prioritize rich tags (featured people, channel/org, niche topics) over generic defaults
+            fallback_tags = (
+                meta.get("youtube_tags")
+                or [t.lstrip("#") for t in (meta.get("hashtags") or [])]
+                or ["Shorts", "Viral", "Trending"]
+            )
+
+            if "youtube" in clean_plat:
+                effective_title = effective_title or meta.get("youtube_title") or clip.get("title") or "Short"
+                effective_caption = effective_caption or meta.get("youtube_description") or clip.get("hook_text") or ""
+                effective_tags = effective_tags or fallback_tags
+            elif "tiktok" in clean_plat:
+                effective_title = effective_title or clip.get("title") or "Clip"
+                effective_caption = effective_caption or meta.get("tiktok_caption") or clip.get("hook_text") or ""
+                effective_tags = effective_tags or fallback_tags
+            elif "instagram" in clean_plat or "facebook" in clean_plat:
+                effective_title = effective_title or clip.get("title") or "Reel"
+                effective_caption = effective_caption or meta.get("instagram_caption") or clip.get("hook_text") or ""
+                effective_tags = effective_tags or fallback_tags
+            else:
+                effective_title = effective_title or clip.get("title") or "Video"
+                effective_caption = effective_caption or clip.get("hook_text") or ""
+                effective_tags = effective_tags or fallback_tags
+
+            # Calculate scheduled time if staggered or scheduled
+            post_schedule_time = None
+            if not is_immediate and target_dt:
+                stagger_offset = (c_idx * len(request.platforms) + p_idx) * (request.stagger_seconds or 0)
+                post_schedule_time = (target_dt + timedelta(seconds=stagger_offset)).isoformat()
+
+            post_record = create_scheduled_post(
+                {
+                    "clip_id": clip_id,
+                    "job_id": clip.get("job_id"),
+                    "platform": clean_plat,
+                    "title": effective_title,
+                    "caption": effective_caption,
+                    "tags": effective_tags,
+                    "privacy_status": request.privacy_status,
+                    "scheduled_for": post_schedule_time,
+                    "status": "queued" if is_immediate else "scheduled",
+                },
+                db_path=DEFAULT_DB_PATH,
+            )
+            created_posts.append(post_record)
+            if is_immediate:
+                post_ids_to_publish_immediately.append(post_record["id"])
+
+    # If immediate, dispatch low-CPU sequential worker in background
+    if is_immediate and post_ids_to_publish_immediately:
+        background_tasks.add_task(
+            _sequential_low_cpu_publisher,
+            post_ids=post_ids_to_publish_immediately,
+            db_path=DEFAULT_DB_PATH,
+        )
+
+    return {
+        "status": "queued",
+        "total_posts": len(created_posts),
+        "immediate": is_immediate,
+        "message": f"Queued {len(created_posts)} post(s) for low-CPU sequential publishing across {len(request.platforms)} platform(s).",
+        "posts": created_posts,
+    }
+
+
 @app.post("/api/social/publish", status_code=status.HTTP_201_CREATED, tags=["Social Media"])
-def publish_or_schedule_clip(request: PublishClipRequest) -> dict[str, Any]:
+def publish_or_schedule_clip(
+    request: PublishClipRequest,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
     """Publish a clip immediately or enqueue it in the scheduled queue."""
     clip = get_clip(request.clip_id, db_path=DEFAULT_DB_PATH)
     if not clip:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Clip '{request.clip_id}' not found.")
 
-    # Determine if scheduled or immediate
+    target_platforms = request.platforms if (request.platforms and len(request.platforms) > 0) else [request.platform]
+
+    # If multiple platforms requested, forward to batch processor for gentle low-CPU handling
+    if len(target_platforms) > 1:
+        batch_req = BatchPublishRequest(
+            clip_ids=[request.clip_id],
+            platforms=target_platforms,
+            title=request.title,
+            caption=request.caption,
+            tags=request.tags,
+            privacy_status=request.privacy_status,
+            scheduled_for=request.scheduled_for,
+            force_republish=request.force_republish,
+        )
+        batch_res = publish_batch_clips_endpoint(batch_req, background_tasks)
+        first_post = batch_res["posts"][0] if batch_res.get("posts") else {}
+        return first_post
+
+    # Single platform path
+    clean_plat = target_platforms[0].lower().strip()
     is_immediate = True
     if request.scheduled_for:
         try:
@@ -444,17 +961,32 @@ def publish_or_schedule_clip(request: PublishClipRequest) -> dict[str, Any]:
         except Exception:
             is_immediate = True
 
+    # Check for existing published or active post to prevent double posting
+    existing = get_existing_active_or_published_post(request.clip_id, clean_plat, db_path=DEFAULT_DB_PATH)
+    if existing and not request.force_republish:
+        if existing.get("status") == "published":
+            logger.info(
+                f"Clip '{request.clip_id}' is already published to {clean_plat} ({existing.get('platform_url')}). "
+                "Returning existing post record to prevent duplicate."
+            )
+            return existing
+        elif existing.get("status") in ("uploading", "queued"):
+            logger.info(
+                f"Clip '{request.clip_id}' is already actively {existing.get('status')} for {clean_plat}."
+            )
+            return existing
+
     post_record = create_scheduled_post(
         {
             "clip_id": request.clip_id,
             "job_id": clip.get("job_id"),
-            "platform": request.platform,
+            "platform": clean_plat,
             "title": request.title,
             "caption": request.caption or "",
             "tags": request.tags,
             "privacy_status": request.privacy_status,
             "scheduled_for": request.scheduled_for if not is_immediate else None,
-            "status": "scheduled",
+            "status": "queued" if is_immediate else "scheduled",
         },
         db_path=DEFAULT_DB_PATH,
     )
@@ -467,7 +999,7 @@ def publish_or_schedule_clip(request: PublishClipRequest) -> dict[str, Any]:
             logger.error(f"Immediate publish error: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to publish clip to {request.platform}: {exc}",
+                detail=f"Failed to publish clip to {clean_plat}: {exc}",
             )
 
     return post_record

@@ -91,6 +91,21 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         if "peak_moment" not in clip_cols:
             conn.execute("ALTER TABLE clips ADD COLUMN peak_moment TEXT;")
 
+        # Ensure add_subtitles, remove_silence, reframe_mode, and custom_prompt columns exist on jobs table
+        job_cols = [c[1] for c in conn.execute("PRAGMA table_info(jobs);").fetchall()]
+        if "add_subtitles" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN add_subtitles INTEGER NOT NULL DEFAULT 1;")
+        if "remove_silence" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN remove_silence INTEGER NOT NULL DEFAULT 1;")
+        if "reframe_mode" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN reframe_mode TEXT NOT NULL DEFAULT 'blur_fill';")
+        if "custom_prompt" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN custom_prompt TEXT;")
+        if "time_range_start" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN time_range_start REAL;")
+        if "time_range_end" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN time_range_end REAL;")
+
         # Social Accounts Table
         conn.execute("""
             CREATE TABLE IF NOT EXISTS social_accounts (
@@ -167,20 +182,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 (json.dumps(default_meta), c["id"]),
             )
 
-        # Auto-seed initial Sandbox Social Accounts if none exist
-        acct_count = conn.execute("SELECT COUNT(*) FROM social_accounts").fetchone()[0]
-        if acct_count == 0:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            conn.execute(
-                """
-                INSERT INTO social_accounts (id, platform, account_name, channel_id, mode, credentials_json, connected_at)
-                VALUES
-                    ('sandbox-youtube', 'youtube', 'AutoClip Creator (YouTube Sandbox)', 'UC_sandbox_autoclip_01', 'sandbox', NULL, ?),
-                    ('sandbox-instagram', 'instagram', '@autoclip.ai (Instagram Sandbox)', 'ig_sandbox_88', 'sandbox', NULL, ?),
-                    ('sandbox-tiktok', 'tiktok', '@autoclip_viral (TikTok Sandbox)', 'tt_sandbox_77', 'sandbox', NULL, ?)
-                """,
-                (now_iso, now_iso, now_iso),
-            )
+        # Auto-seed initial social accounts (disabled: only real accounts are used)
+        pass
 
     logger.info(f"Database initialized at {db_path}")
 
@@ -206,6 +209,12 @@ def create_job(
     source_url: str,
     video_id: str | None = None,
     num_clips: int = 3,
+    add_subtitles: bool = True,
+    remove_silence: bool = True,
+    reframe_mode: str = "blur_fill",
+    custom_prompt: str | None = None,
+    time_range_start: float | None = None,
+    time_range_end: float | None = None,
     job_id: str | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
@@ -216,10 +225,26 @@ def create_job(
     with get_db_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO jobs (id, source_url, video_id, num_clips, status, progress_pct, current_step, created_at)
-            VALUES (?, ?, ?, ?, 'queued', 0, 'Job queued for processing', ?)
+            INSERT INTO jobs (
+                id, source_url, video_id, num_clips, add_subtitles, remove_silence,
+                reframe_mode, custom_prompt, time_range_start, time_range_end,
+                status, progress_pct, current_step, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 'Job queued for processing', ?)
             """,
-            (job_uuid, source_url, video_id, int(num_clips), now_iso),
+            (
+                job_uuid,
+                source_url,
+                video_id,
+                int(num_clips),
+                1 if add_subtitles else 0,
+                1 if remove_silence else 0,
+                str(reframe_mode),
+                custom_prompt.strip() if custom_prompt else None,
+                float(time_range_start) if time_range_start is not None else None,
+                float(time_range_end) if time_range_end is not None else None,
+                now_iso,
+            ),
         )
 
     return get_job(job_uuid, db_path=db_path)  # type: ignore[return-value]
@@ -255,6 +280,49 @@ def update_job(
     return get_job(job_id, db_path=db_path)
 
 
+def _attach_published_platforms_to_clips(
+    clips: list[dict[str, Any]],
+    conn: sqlite3.Connection,
+) -> None:
+    """Enrich clip dictionaries with list of published social media platform posts."""
+    if not clips:
+        return
+    clip_ids = [c["id"] for c in clips if isinstance(c, dict) and "id" in c]
+    if not clip_ids:
+        return
+
+    placeholders = ",".join("?" for _ in clip_ids)
+    try:
+        pub_rows = conn.execute(
+            f"""
+            SELECT id, clip_id, platform, platform_url, published_at, status
+            FROM scheduled_posts
+            WHERE clip_id IN ({placeholders}) AND status = 'published'
+            ORDER BY published_at DESC
+            """,
+            clip_ids,
+        ).fetchall()
+    except Exception:
+        pub_rows = []
+
+    pub_by_clip: dict[str, list[dict[str, Any]]] = {}
+    for pr in pub_rows:
+        cid = pr["clip_id"]
+        pub_by_clip.setdefault(cid, [])
+        if not any(item["platform"] == pr["platform"] for item in pub_by_clip[cid]):
+            pub_by_clip[cid].append({
+                "id": pr["id"],
+                "platform": pr["platform"],
+                "platform_url": pr["platform_url"],
+                "published_at": pr["published_at"],
+                "status": pr["status"],
+            })
+
+    for c in clips:
+        if isinstance(c, dict):
+            c["published_platforms"] = pub_by_clip.get(c.get("id", ""), [])
+
+
 def get_job(job_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any] | None:
     """Retrieve a single job with all associated clips."""
     with get_db_connection(db_path) as conn:
@@ -267,7 +335,13 @@ def get_job(job_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any
             "SELECT * FROM clips WHERE job_id = ? ORDER BY clip_index ASC",
             (job_id,),
         ).fetchall()
-        job["clips"] = [row_to_dict(r) for r in clip_rows]
+        clips = [row_to_dict(r) for r in clip_rows]
+        _attach_published_platforms_to_clips(clips, conn)
+        for c in clips:
+            if isinstance(c, dict):
+                c["source_url"] = job.get("source_url")
+                c["video_id"] = job.get("video_id")
+        job["clips"] = clips
         return job
 
 
@@ -283,13 +357,21 @@ def get_all_jobs(
         if not include_clips:
             return jobs
 
+        all_clips: list[dict[str, Any]] = []
         for job in jobs:
             clip_rows = conn.execute(
                 "SELECT * FROM clips WHERE job_id = ? ORDER BY clip_index ASC",
                 (job["id"],),
             ).fetchall()
-            job["clips"] = [row_to_dict(r) for r in clip_rows]
+            job_clips = [row_to_dict(r) for r in clip_rows]
+            for c in job_clips:
+                if isinstance(c, dict):
+                    c["source_url"] = job.get("source_url")
+                    c["video_id"] = job.get("video_id")
+            job["clips"] = job_clips
+            all_clips.extend(job_clips)
 
+        _attach_published_platforms_to_clips(all_clips, conn)
         return jobs
 
 
@@ -298,6 +380,137 @@ def delete_job(job_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
     with get_db_connection(db_path) as conn:
         cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         return cursor.rowcount > 0
+
+
+def clean_orphaned_jobs(db_path: Path | str = DEFAULT_DB_PATH) -> list[str]:
+    """Recover jobs left in transient states (e.g. processing_clips, queued) after a server restart.
+
+    If a job already produced clips, mark it as completed with preserved clips.
+    If a job produced 0 clips, mark it as failed (interrupted by server restart).
+    Returns list of updated job IDs.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    recovered_job_ids: list[str] = []
+
+    with get_db_connection(db_path) as conn:
+        active_jobs = conn.execute(
+            """
+            SELECT id, num_clips, (SELECT COUNT(*) FROM clips WHERE clips.job_id = jobs.id) as clip_count
+            FROM jobs
+            WHERE status NOT IN ('completed', 'failed', 'cancelled')
+            """
+        ).fetchall()
+
+        for row in active_jobs:
+            job_id, num_clips, clip_count = row["id"], row["num_clips"], row["clip_count"]
+            if clip_count > 0:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'completed',
+                        progress_pct = 100,
+                        current_step = ?,
+                        completed_at = ?
+                    WHERE id = ?
+                    """,
+                    (f"Completed with {clip_count} of {num_clips} clips (interrupted by server restart)", now_iso, job_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed',
+                        error_message = 'Job was interrupted by server restart before clips completed.',
+                        current_step = 'Failed: Interrupted by server restart'
+                    WHERE id = ?
+                    """,
+                    (job_id,),
+                )
+            recovered_job_ids.append(job_id)
+
+    if recovered_job_ids:
+        logger.info(f"Cleaned up {len(recovered_job_ids)} orphaned jobs on startup: {recovered_job_ids}")
+    return recovered_job_ids
+
+
+def clean_orphaned_posts(db_path: Path | str = DEFAULT_DB_PATH) -> list[str]:
+    """Recover posts left in transient 'uploading' states across server restarts.
+
+    If the post was already published on that platform (e.g. duplicate enqueue), delete it.
+    Otherwise, mark it as 'failed' with an explanation so it can be retried or cleared.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cleaned_post_ids: list[str] = []
+
+    with get_db_connection(db_path) as conn:
+        stuck_posts = conn.execute(
+            """
+            SELECT id, clip_id, platform, title, status, created_at
+            FROM scheduled_posts
+            WHERE status = 'uploading'
+            """
+        ).fetchall()
+
+        for post in stuck_posts:
+            post_id = post["id"]
+            clip_id = post["clip_id"]
+            platform = post["platform"]
+
+            already_published = conn.execute(
+                """
+                SELECT id, platform_url FROM scheduled_posts
+                WHERE clip_id = ? AND LOWER(platform) = LOWER(?) AND status = 'published' AND id != ?
+                LIMIT 1
+                """,
+                (clip_id, platform, post_id),
+            ).fetchone()
+
+            if already_published:
+                conn.execute("DELETE FROM scheduled_posts WHERE id = ?", (post_id,))
+                logger.info(
+                    f"Deleted orphaned duplicate upload post {post_id} (already published on {platform} at {already_published['platform_url']})"
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE scheduled_posts
+                    SET status = 'failed',
+                        error_message = 'Upload interrupted by server restart or network timeout. Please retry.'
+                    WHERE id = ?
+                    """,
+                    (post_id,),
+                )
+                logger.info(f"Marked orphaned upload post {post_id} as failed (server restart/interruption).")
+
+            cleaned_post_ids.append(post_id)
+
+    return cleaned_post_ids
+
+
+def cancel_job(job_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    """Mark a job as cancelled by user in SQLite, preserving any clips already generated."""
+    job = get_job(job_id, db_path=db_path)
+    if not job:
+        return None
+
+    if job.get("status") in ("completed", "failed", "cancelled"):
+        return job
+
+    clips_count = len(job.get("clips", []))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    step_msg = (
+        f"Clipping stopped by user ({clips_count} clip(s) saved)"
+        if clips_count > 0
+        else "Clipping stopped by user"
+    )
+
+    return update_job(
+        job_id,
+        status="cancelled",
+        current_step=step_msg,
+        completed_at=now_iso,
+        db_path=db_path,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -371,10 +584,22 @@ def add_clip(
 
 
 def get_clip(clip_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any] | None:
-    """Retrieve a single clip by its ID."""
+    """Retrieve a single clip by its ID, enriched with video_id and source_url from its parent job."""
     with get_db_connection(db_path) as conn:
-        row = conn.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
-        return row_to_dict(row)
+        row = conn.execute(
+            """
+            SELECT c.*, j.source_url, j.video_id
+            FROM clips c
+            LEFT JOIN jobs j ON c.job_id = j.id
+            WHERE c.id = ?
+            """,
+            (clip_id,),
+        ).fetchone()
+        if not row:
+            return None
+        clip = row_to_dict(row)
+        _attach_published_platforms_to_clips([clip], conn)
+        return clip
 
 
 def update_clip_metadata(
@@ -386,6 +611,40 @@ def update_clip_metadata(
     meta_str = json.dumps(social_metadata) if isinstance(social_metadata, dict) else str(social_metadata)
     with get_db_connection(db_path) as conn:
         conn.execute("UPDATE clips SET social_metadata = ? WHERE id = ?", (meta_str, clip_id))
+    return get_clip(clip_id, db_path=db_path)
+
+
+def update_clip(
+    clip_id: str,
+    title: str | None = None,
+    hook_text: str | None = None,
+    social_metadata: dict[str, Any] | None = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any] | None:
+    """Update title, hook_text, and/or social_metadata for an existing clip."""
+    fields: list[str] = []
+    params: list[Any] = []
+
+    if title is not None:
+        fields.append("title = ?")
+        params.append(title.strip())
+
+    if hook_text is not None:
+        fields.append("hook_text = ?")
+        params.append(hook_text.strip())
+
+    if social_metadata is not None:
+        meta_str = json.dumps(social_metadata) if isinstance(social_metadata, dict) else str(social_metadata)
+        fields.append("social_metadata = ?")
+        params.append(meta_str)
+
+    if not fields:
+        return get_clip(clip_id, db_path=db_path)
+
+    params.append(clip_id)
+    with get_db_connection(db_path) as conn:
+        conn.execute(f"UPDATE clips SET {', '.join(fields)} WHERE id = ?", params)
+
     return get_clip(clip_id, db_path=db_path)
 
 
@@ -608,19 +867,72 @@ def get_scheduled_posts(
 
 
 def get_due_scheduled_posts(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
-    """Retrieve posts that are due for publishing."""
+    """Retrieve posts that are strictly scheduled for now or in the past.
+
+    Immediate / queued posts (scheduled_for IS NULL) are processed by the sequential
+    publisher worker and are NOT claimed by the periodic scheduler loop.
+    """
     now_iso = datetime.now(timezone.utc).isoformat()
     with get_db_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT * FROM scheduled_posts
             WHERE status = 'scheduled'
-              AND (scheduled_for IS NULL OR scheduled_for <= ?)
-            ORDER BY created_at ASC
+              AND scheduled_for IS NOT NULL
+              AND scheduled_for <= ?
+            ORDER BY scheduled_for ASC
             """,
             (now_iso,),
         ).fetchall()
         return [row_to_dict(r) for r in rows]
+
+
+def claim_post_for_publishing(
+    post_id: str,
+    allow_retry_failed: bool = False,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> bool:
+    """Atomically claim a post for publishing by changing its status to 'uploading'.
+
+    Returns True if this worker successfully acquired the exclusive claim,
+    or False if the post is already uploading, already published, or claimed by another worker.
+    """
+    valid_statuses = ["scheduled", "queued"]
+    if allow_retry_failed:
+        valid_statuses.append("failed")
+
+    placeholders = ",".join("?" for _ in valid_statuses)
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE scheduled_posts
+            SET status = 'uploading'
+            WHERE id = ? AND status IN ({placeholders})
+            """,
+            (post_id, *valid_statuses),
+        )
+        return cur.rowcount > 0
+
+
+def get_existing_active_or_published_post(
+    clip_id: str,
+    platform: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any] | None:
+    """Check if a post for this clip and platform is already active (uploading, queued, scheduled) or published."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM scheduled_posts
+            WHERE clip_id = ?
+              AND LOWER(platform) = LOWER(?)
+              AND status IN ('published', 'uploading', 'scheduled', 'queued')
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (clip_id, platform),
+        ).fetchone()
+        return row_to_dict(row) if row else None
 
 
 def delete_scheduled_post(post_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
@@ -649,19 +961,53 @@ def seed_from_phase3_if_empty(
         if count > 0:
             return False
 
-    if not json_path.exists():
-        logger.info(f"No seed file found at {json_path}")
-        return False
+    data: dict[str, Any] = {}
+    if json_path.exists():
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f"Could not read seed file at {json_path}: {e}")
+
+    default_clips = [
+        {
+            "title": "You Can't Connect The Dots Looking Forward",
+            "hook_text": "You can't connect the dots looking forward; you can only connect them looking backwards.",
+            "start_time": 68.0,
+            "end_time": 105.0,
+            "duration": 37.0,
+            "virality_score": 96,
+            "reasoning": "Legendary mindset insight on trusting your intuition.",
+            "final_file_size_mb": 14.2,
+        },
+        {
+            "title": "Getting Fired From Apple Was The Best Thing",
+            "hook_text": "Getting fired from Apple was the best thing that could have ever happened to me.",
+            "start_time": 312.0,
+            "end_time": 358.0,
+            "duration": 46.0,
+            "virality_score": 94,
+            "reasoning": "High-tension narrative about failure turning into creative freedom.",
+            "final_file_size_mb": 17.5,
+        },
+        {
+            "title": "Stay Hungry. Stay Foolish.",
+            "hook_text": "Your time is limited, so don't waste it living someone else's life. Stay hungry, stay foolish.",
+            "start_time": 820.0,
+            "end_time": 868.0,
+            "duration": 48.0,
+            "virality_score": 98,
+            "reasoning": "The most quoted graduation commencement climax in history.",
+            "final_file_size_mb": 18.1,
+        },
+    ]
 
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
         seed_job_id = "seed-stanford-jobs-2005"
         now_iso = datetime.now(timezone.utc).isoformat()
         video_id = data.get("video_id", "UF8uR6Z6KLc")
         source_url = data.get("source_url", "https://www.youtube.com/watch?v=UF8uR6Z6KLc")
-        clips = data.get("final_clips", [])
+        clips = data.get("final_clips") or default_clips
 
         with get_db_connection(db_path) as conn:
             conn.execute(

@@ -5,5 +5,12 @@ backend/.env
 .env
 __pycache__/
 *.pyc
+client_secret.json
+*client_secret*.json
+meta_secret.json
+*meta_secret*.json
+tiktok_secret.json
+*tiktok_secret*.json
+*.token.json
 
 .DS_Store

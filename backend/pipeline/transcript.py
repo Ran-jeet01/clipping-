@@ -4,15 +4,29 @@ Provides zero-download transcript retrieval using youtube-transcript-api
 with a robust fallback to yt-dlp.
 """
 
+import concurrent.futures
 import json
 import logging
+import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
+
+# Force IPv4 socket resolution globally to prevent Linux IPv6 hanging
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+
+socket.getaddrinfo = _ipv4_getaddrinfo
 
 from youtube_transcript_api import (
     YouTubeTranscriptApi,
@@ -69,7 +83,7 @@ def extract_video_id(url: str) -> str:
     raise ValueError(f"Could not extract a valid 11-character YouTube video ID from '{url}'")
 
 
-def _fetch_with_youtube_transcript_api(video_id: str) -> list[dict[str, Any]]:
+def _fetch_with_youtube_transcript_api_inner(video_id: str) -> list[dict[str, Any]]:
     """Attempt transcript fetch using youtube-transcript-api.
 
     Prefers manual English captions, falling back to auto-generated English,
@@ -141,16 +155,33 @@ def _fetch_with_youtube_transcript_api(video_id: str) -> list[dict[str, Any]]:
     return normalized
 
 
+def _fetch_with_youtube_transcript_api(video_id: str, timeout_sec: float = 12.0) -> list[dict[str, Any]]:
+    """Attempt transcript fetch using youtube-transcript-api with a strict timeout."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_fetch_with_youtube_transcript_api_inner, video_id)
+        try:
+            return future.result(timeout=timeout_sec)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError(f"youtube-transcript-api timed out after {timeout_sec}s for video {video_id}")
+
+
 def _fetch_with_ytdlp_fallback(video_id: str) -> list[dict[str, Any]]:
     """Fallback transcript extraction using `yt-dlp --skip-download --write-auto-sub`."""
     video_url = f"https://www.youtube.com/watch?v={video_id}"
 
+    node_bin = shutil.which("node") or shutil.which("nodejs")
+    if not node_bin:
+        nvm_node = Path.home() / ".nvm/versions/node/v24.11.1/bin/node"
+        if nvm_node.exists() and os.access(nvm_node, os.X_OK):
+            node_bin = str(nvm_node)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         outtmpl = str(Path(tmpdir) / "%(id)s.%(ext)s")
-        cmd = [
+        base_cmd = [
             sys.executable,
             "-m",
             "yt_dlp",
+            "--force-ipv4",
             "--skip-download",
             "--write-auto-sub",
             "--write-subs",
@@ -160,64 +191,77 @@ def _fetch_with_ytdlp_fallback(video_id: str) -> list[dict[str, Any]]:
             "vtt/srt/best",
             "--no-playlist",
             "--no-warnings",
-            "-o",
-            outtmpl,
-            video_url,
+        ]
+        if node_bin:
+            base_cmd.extend(["--js-runtimes", f"node:{node_bin}", "--remote-components", "ejs:github"])
+
+        attempts = [
+            base_cmd + ["-o", outtmpl, video_url],
+            base_cmd + ["--cookies-from-browser", "chrome", "-o", outtmpl, video_url],
         ]
 
-        try:
-            logger.info(f"Executing yt-dlp subtitle extraction for {video_id}...")
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-            )
-        except Exception as e:
-            raise RuntimeError(f"yt-dlp subprocess execution failed: {e}")
+        sub_env = os.environ.copy()
+        lib_ipv4 = Path(__file__).resolve().parent.parent / "libforceipv4.so"
+        if lib_ipv4.exists():
+            sub_env["LD_PRELOAD"] = str(lib_ipv4)
 
-        # Scan for downloaded subtitle files
-        sub_files = list(Path(tmpdir).glob("*.vtt"))
-        if not sub_files:
-            sub_files = list(Path(tmpdir).glob("*.srt"))
+        last_error = ""
+        for cmd in attempts:
+            try:
+                logger.info(f"Executing yt-dlp subtitle extraction for {video_id} (cmd={' '.join(cmd[:6])})...")
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=55,
+                    check=False,
+                    env=sub_env,
+                )
+            except Exception as e:
+                last_error = str(e)
+                continue
 
-        if not sub_files:
-            sub_files = list(Path(tmpdir).glob("*.json3"))
-            if sub_files:
-                with open(sub_files[0], "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                segments = []
-                for ev in data.get("events", []):
-                    if "segs" in ev:
-                        text = "".join(s.get("utf8", "") for s in ev["segs"]).replace("\n", " ").strip()
-                        if text:
-                            start = round(float(ev.get("tStartMs", 0)) / 1000.0, 2)
-                            dur = round(float(ev.get("dDurationMs", 0)) / 1000.0, 2)
-                            segments.append({
-                                "text": text,
-                                "start": start,
-                                "duration": dur,
-                                "end": round(start + dur, 2),
-                            })
-                if segments:
-                    return segments
+            # Scan for downloaded subtitle files
+            sub_files = list(Path(tmpdir).glob("*.vtt"))
+            if not sub_files:
+                sub_files = list(Path(tmpdir).glob("*.srt"))
 
-        for sub_file in sub_files:
-            content = sub_file.read_text(encoding="utf-8", errors="replace")
-            if sub_file.name.endswith(".vtt"):
-                segments = _parse_vtt(content)
-                if segments:
-                    return segments
-            elif sub_file.name.endswith(".srt"):
-                segments = _parse_srt(content)
-                if segments:
-                    return segments
+            if not sub_files:
+                sub_files = list(Path(tmpdir).glob("*.json3"))
+                if sub_files:
+                    with open(sub_files[0], "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    segments = []
+                    for ev in data.get("events", []):
+                        if "segs" in ev:
+                            text = "".join(s.get("utf8", "") for s in ev["segs"]).replace("\n", " ").strip()
+                            if text:
+                                start = round(float(ev.get("tStartMs", 0)) / 1000.0, 2)
+                                dur = round(float(ev.get("dDurationMs", 0)) / 1000.0, 2)
+                                segments.append({
+                                    "text": text,
+                                    "start": start,
+                                    "duration": dur,
+                                    "end": round(start + dur, 2),
+                                })
+                    if segments:
+                        return segments
 
-        stderr_tail = (result.stderr or "")[-300:]
+            for sub_file in sub_files:
+                content = sub_file.read_text(encoding="utf-8", errors="replace")
+                if sub_file.name.endswith(".vtt"):
+                    segments = _parse_vtt(content)
+                    if segments:
+                        return segments
+                elif sub_file.name.endswith(".srt"):
+                    segments = _parse_srt(content)
+                    if segments:
+                        return segments
+
+            last_error = (result.stderr or "")[-300:]
+
         raise RuntimeError(
-            f"Failed to extract transcript using yt-dlp for video: {video_id}. "
-            f"Exit code: {result.returncode}. Stderr: {stderr_tail}"
+            f"Failed to extract transcript using yt-dlp for video: {video_id}. {last_error}"
         )
 
 
@@ -325,11 +369,75 @@ def get_transcript(video_id: str) -> list[dict[str, Any]]:
 
 
 def format_timestamp(seconds: float) -> str:
-    """Format seconds into MM:SS string."""
+    """Format seconds into MM:SS or HH:MM:SS string."""
     total_seconds = max(0, int(seconds))
-    minutes = total_seconds // 60
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
     secs = total_seconds % 60
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def parse_timestamp_to_seconds(val: str | float | int | None) -> float | None:
+    """Parse various timestamp formats into seconds (float).
+
+    Supported formats:
+    - Raw numeric seconds: 150, 150.5, "150", "150s"
+    - MM:SS format: "02:30", "2:30"
+    - HH:MM:SS format: "01:15:30", "1:15:30"
+    - Compact durations: "2m30s", "1h15m30s", "45s", "1h5m"
+    - YouTube URLs with t= parameter: "https://youtu.be/xyz?t=150", "https://youtube.com/watch?v=xyz&t=2m30s"
+    """
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return max(0.0, float(val))
+    val_str = str(val).strip()
+    if not val_str:
+        return None
+
+    # Handle YouTube URL timestamp parameter if user pasted URL or query string
+    if "t=" in val_str:
+        val_str = val_str.split("t=")[-1].split("&")[0].split("#")[0].strip()
+
+    # Normalize: strip quotes or trailing spaces
+    val_str = val_str.strip("\"' ")
+
+    # Check for formats with h, m, s letters like "1h30m20s", "2m30s", "45s"
+    if any(c in val_str.lower() for c in ["h", "m", "s"]):
+        pattern = re.compile(
+            r"^(?:(?P<hours>\d+(?:\.\d+)?)\s*h)?\s*(?:(?P<mins>\d+(?:\.\d+)?)\s*m)?\s*(?:(?P<secs>\d+(?:\.\d+)?)\s*s?)?$",
+            re.IGNORECASE,
+        )
+        m = pattern.match(val_str)
+        if m and (m.group("hours") or m.group("mins") or m.group("secs")):
+            h = float(m.group("hours") or 0.0)
+            mins = float(m.group("mins") or 0.0)
+            s = float(m.group("secs") or 0.0)
+            return max(0.0, round(h * 3600.0 + mins * 60.0 + s, 2))
+
+    # Colon separated format: "SS", "MM:SS", or "HH:MM:SS"
+    if ":" in val_str:
+        parts = val_str.split(":")
+        try:
+            if len(parts) == 2:
+                m = float(parts[0])
+                s = float(parts[1])
+                return max(0.0, round(m * 60.0 + s, 2))
+            elif len(parts) == 3:
+                h = float(parts[0])
+                m = float(parts[1])
+                s = float(parts[2])
+                return max(0.0, round(h * 3600.0 + m * 60.0 + s, 2))
+        except ValueError:
+            return None
+
+    # Pure number string
+    try:
+        return max(0.0, round(float(val_str), 2))
+    except ValueError:
+        return None
 
 
 def format_transcript_for_llm(segments: list[dict[str, Any]]) -> str:

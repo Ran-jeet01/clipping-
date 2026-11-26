@@ -279,7 +279,9 @@ def test_live_uvicorn_server() -> None:
         print(f"✓ Live GET /api/jobs -> {jobs_res.status_code}: {len(jobs_data)} job(s)")
 
         # Live media streaming test
-        first_clip = jobs_data[0]["clips"][0]
+        jobs_with_clips = [j for j in jobs_data if j.get("clips")]
+        assert len(jobs_with_clips) > 0, "Expected at least one job with clips"
+        first_clip = jobs_with_clips[0]["clips"][0]
         stream_url = f"http://127.0.0.1:{port}{first_clip['video_url']}"
         with httpx.stream("GET", stream_url) as stream_resp:
             assert stream_resp.status_code == 200

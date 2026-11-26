@@ -4,13 +4,19 @@ set -e
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Ensure Node.js v24 (LTS/compatible) is prioritized in PATH for Next.js
-if [ -d "$HOME/.nvm/versions/node/v24.14.0/bin" ]; then
+if [ -d "$HOME/.nvm/versions/node" ]; then
+    LATEST_NODE=$(find "$HOME/.nvm/versions/node" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 2>/dev/null)
+    if [ -n "$LATEST_NODE" ]; then
+        export PATH="$LATEST_NODE/bin:$PATH"
+    fi
+elif [ -d "$HOME/.nvm/versions/node/v24.14.0/bin" ]; then
     export PATH="$HOME/.nvm/versions/node/v24.14.0/bin:$PATH"
 fi
 export NEXT_TELEMETRY_DISABLED=1
 export BROWSERSLIST_IGNORE_OLD_DATA=1
 
-echo "======================================================================"
+echo "=====================================
+================================="
 echo "  Starting AutoClip AI Studio (FastAPI Backend + Next.js Dashboard)"
 echo "======================================================================"
 

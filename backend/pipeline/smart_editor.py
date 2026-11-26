@@ -131,6 +131,8 @@ def assemble_clip_segments(
         "aac",
         "-b:a",
         "192k",
+        "-movflags",
+        "+faststart",
         str(out_file),
     ]
 
@@ -259,6 +261,8 @@ def remove_dead_air(
             "copy",
             "-c:a",
             "copy",
+            "-movflags",
+            "+faststart",
             str(out_file),
         ]
         subprocess.run(cmd, capture_output=True, check=True)
@@ -297,6 +301,8 @@ def remove_dead_air(
         "aac",
         "-b:a",
         "192k",
+        "-movflags",
+        "+faststart",
         str(out_file),
     ]
 
@@ -390,6 +396,8 @@ def apply_dynamic_zooms(
         "aac",
         "-b:a",
         "192k",
+        "-movflags",
+        "+faststart",
         str(out_file),
     ]
 
